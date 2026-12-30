@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,100 +16,16 @@ import (
 	"time"
 )
 
-const version = "0.2.0"
-
-type take struct {
-	rec      *recording
-	dev      *malgo.Device
-	queue    chan []byte
-	overflow chan struct{}
-	paused   bool
-	peak     int
-}
-
-func (t *take) receive(_ []byte, in []byte, _ uint32) {
-	if len(in) == 0 {
-		return
-	}
-	select {
-	case t.queue <- append([]byte(nil), in...):
-	default:
-		select {
-		case t.overflow <- struct{}{}:
-		default:
-		}
-	}
-}
-func start(ctx malgo.Context, dir string) (*take, error) {
-	t := &take{queue: make(chan []byte, 256), overflow: make(chan struct{}, 1)}
-	cfg := malgo.DefaultDeviceConfig(malgo.Capture)
-	cfg.SampleRate = rate
-	cfg.Capture.Channels = 1
-	cfg.Capture.Format = malgo.FormatS16
-	cfg.PeriodSizeInMilliseconds = 20
-	var err error
-	t.dev, err = malgo.InitDevice(ctx, cfg, malgo.DeviceCallbacks{Data: t.receive})
-	if err != nil {
-		return nil, fmt.Errorf("check microphone & permissions: %w", err)
-	}
-	t.rec, err = create(dir)
-	if err != nil {
-		t.dev.Uninit()
-		return nil, err
-	}
-	if err = t.dev.Start(); err != nil {
-		t.dev.Uninit()
-		t.rec.finish()
-		return nil, err
-	}
-	return t, nil
-}
-func (t *take) drain() error {
-	t.peak = 0
-	for n := len(t.queue); n > 0; n-- {
-		p := <-t.queue
-		for i := 0; i+1 < len(p); i += 2 {
-			v := int(int16(binary.LittleEndian.Uint16(p[i:])))
-			t.peak = max(t.peak, v, -v)
-		}
-		if err := t.rec.write(p); err != nil {
-			return err
-		}
-	}
-	select {
-	case <-t.overflow:
-		return errors.New("audio buffer overflow")
-	default:
-		return nil
-	}
-}
-func (t *take) pause() error {
-	if t.paused {
-		if err := t.dev.Start(); err != nil {
-			return err
-		}
-	} else {
-		if err := t.dev.Stop(); err != nil {
-			return err
-		}
-		if err := t.drain(); err != nil {
-			return err
-		}
-	}
-	t.paused = !t.paused
-	t.peak = 0
-	return nil
-}
-func (t *take) save() error {
-	t.dev.Uninit()
-	err := t.drain()
-	return errors.Join(err, t.rec.finish())
-}
+const version = "0.3.0"
 
 type app struct {
 	dir, message, last string
 	current            *take
-	history            []rune
+	history            []float64
+	opt                settings
+	mics               []malgo.DeviceInfo
+	mic                int
+	phase              float64
 	failed             bool
 }
 
@@ -160,8 +75,7 @@ func (a *app) draw(s tcell.Screen) {
 	status := "○ READY"
 	c := int32(mint)
 	var count uint64
-	peak := 0
-	name := "Default microphone"
+	var levels [2]float64
 	if t := a.current; t != nil {
 		status = "● REC"
 		c = red
@@ -169,43 +83,110 @@ func (a *app) draw(s tcell.Screen) {
 			status = "Ⅱ PAUSED"
 			c = 0xffc56b
 		}
-		count = t.rec.samples + uint64(len(t.rec.pending)/2)
-		peak = t.peak
-		name = filepath.Base(t.rec.f.Name())
+		count = t.rec.samples + uint64(len(t.rec.pending)/t.rec.stride())
+		levels = t.levels
 	}
-	sec := count / rate
-	timer := fmt.Sprintf("%02d:%02d:%02d.%d", sec/3600, sec/60%60, sec%60, count*10/rate%10)
-	if w < 43 || h < 15 {
+	timer := fmt.Sprintf("%02d:%02d:%02d.%d", count/rate/3600, count/rate/60%60, count/rate%60, count*10/rate%10)
+	if w < 46 || h < 19 {
 		line(0, c, status+" "+timer)
 		line(1, white, "R Rec  S Save  Q Quit")
+		line(2, gray, "Resize to 46 x 19")
+		line(3, mint, modes[a.opt.mode])
+		line(4, red, a.message)
 		s.Show()
 		return
 	}
-	line(1, mint, "▂▅█▃  FLUXDECK   /   RECORDER  "+version)
-	line(3, c, status+"    "+timer)
-	line(4, white, name)
-	line(5, gray, "FLAC  ·  48 kHz  ·  16 bit  ·  Mono")
-	db := 20 * math.Log10(float64(max(1, peak))/32768)
-	bars := w - 17
-	fill := max(0, int((60+db)/60*float64(bars)))
-	color := int32(mint)
-	if peak >= 32767 {
-		color = red
+	line(0, mint, "▂▅█▃  FLUXDECK   /   RECORDER  "+version)
+	line(2, c, status+"   "+timer+"   "+modes[a.opt.mode])
+	name := "Auto · Windows default"
+	if a.mic > 0 {
+		name = a.mics[a.mic-1].Name()
 	}
-	line(7, color, strings.Repeat("▰", fill)+strings.Repeat("·", bars-fill)+fmt.Sprintf(" %5.1f dBFS", db))
-	if len(a.history) > w-4 {
-		a.history = a.history[len(a.history)-(w-4):]
+	if a.opt.mode == system {
+		name = "Off"
 	}
-	line(8, mint, strings.Repeat("▁", w-4-len(a.history))+string(a.history))
-	line(10, gray, a.dir)
-	color = mint
+	line(3, white, "MIC  "+name)
+	line(4, gray, fmt.Sprintf("FLAC   48 kHz   %d bit   %s", a.opt.depth, []string{"", "Mono", "Stereo"}[a.opt.channels]))
+	for j, label := range []string{"MIC", "SYS"} {
+		level := levels[j]
+		bars := w - 21
+		db := 20 * math.Log10(max(0.000001, level))
+		fill := max(0, min(bars, int((60+db)*float64(bars)/60)))
+		col := int32(mint)
+		if j == 1 {
+			col = 0x92baff
+		}
+		if level >= 0.999 {
+			col = red
+		}
+		reading := fmt.Sprintf("%6.1f dBFS", db)
+		if level == 0 {
+			reading = "    −∞ dBFS"
+		}
+		line(6+j, col, label+"  "+strings.Repeat("━", fill)+strings.Repeat("·", bars-fill)+" "+reading)
+	}
+	a.wave(s, base, w-4, 9, h-15)
+	line(h-6, gray, a.dir)
+	col := int32(mint)
 	if a.failed {
-		color = red
+		col = red
 	}
-	line(11, color, a.message)
-	line(h-2, white, "R Record   Space Pause/Resume   S Save")
-	line(h-1, gray, "Q Save & quit")
+	line(h-5, col, a.message)
+	line(h-3, white, "R Rec   Space Pause   S Save   Q Quit")
+	if a.current == nil {
+		line(h-2, gray, "M Source   ↑↓ Mic   B Bits   C Channels")
+		line(h-1, gray, "F5 Refresh devices")
+	} else {
+		line(h-2, gray, filepath.Base(a.current.rec.f.Name()))
+	}
 	s.Show()
+}
+func (a *app) refresh(ctx malgo.Context) {
+	mics, err := ctx.Devices(malgo.Capture)
+	a.mics = mics
+	a.mic = 0
+	a.opt.mic = nil
+	if err != nil {
+		a.message = "Mic list unavailable · Auto selected"
+		return
+	}
+	a.message = fmt.Sprintf("%d microphones · Auto selected", len(mics))
+}
+func (a *app) configure(ctx malgo.Context, k *tcell.EventKey) {
+	if a.current != nil {
+		return
+	}
+	switch k.Key() {
+	case tcell.KeyF5:
+		a.refresh(ctx)
+		return
+	case tcell.KeyUp, tcell.KeyDown:
+		step := 1
+		if k.Key() == tcell.KeyUp {
+			step = -1
+		}
+		a.mic = (a.mic + len(a.mics) + 1 + step) % (len(a.mics) + 1)
+		a.opt.mic = nil
+		if a.mic > 0 {
+			a.opt.mic = &a.mics[a.mic-1].ID
+		}
+		if a.opt.mode == system {
+			a.opt.mode = both
+		}
+	default:
+		switch strings.ToLower(string(k.Rune())) {
+		case "m":
+			a.opt.mode = (a.opt.mode + 1) % 3
+		case "b":
+			a.opt.depth = 40 - a.opt.depth
+		case "c":
+			a.opt.channels = 3 - a.opt.channels
+		default:
+			return
+		}
+	}
+	a.failed = false
+	a.message = "R to start · " + modes[a.opt.mode]
 }
 func run() error {
 	home, e := os.UserHomeDir()
@@ -244,7 +225,11 @@ func run() error {
 		return e
 	}
 	defer s.Fini()
-	a := app{dir: path, message: "Press R to start a new recording"}
+	a := app{dir: path, opt: settings{format: format{2, 24}, mode: both}}
+	if runtime.GOOS != "windows" {
+		a.opt.mode = microphone
+	}
+	a.refresh(ctx.Context)
 	events := make(chan tcell.Event, 8)
 	quit := make(chan struct{})
 	defer close(quit)
@@ -252,7 +237,7 @@ func run() error {
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt)
 	defer signal.Stop(interrupt)
-	timer := time.NewTicker(60 * time.Millisecond)
+	timer := time.NewTicker(33 * time.Millisecond)
 	defer timer.Stop()
 	defer a.stop(nil)
 	for {
@@ -270,6 +255,7 @@ func run() error {
 			case *tcell.EventResize:
 				s.Sync()
 			case *tcell.EventKey:
+				a.configure(ctx.Context, k)
 				if k.Key() == tcell.KeyCtrlC || k.Key() == tcell.KeyEscape {
 					exit = true
 				}
@@ -278,7 +264,7 @@ func run() error {
 					if a.current == nil {
 						a.history = nil
 						a.message = ""
-						a.current, e = start(ctx.Context, path)
+						a.current, e = start(ctx.Context, path, a.opt)
 						a.failed = e != nil
 						if e != nil {
 							a.message = e.Error()
@@ -297,13 +283,18 @@ func run() error {
 				}
 			}
 		case <-timer.C:
+			a.phase += 0.11
 			if t := a.current; t != nil && !t.paused {
-				if err := t.drain(); err != nil {
+				if err := t.drain(false); err != nil {
 					a.stop(err)
-				} else if !t.dev.IsStarted() {
+				} else if !t.live() {
 					a.stop(errors.New("input disconnected"))
 				} else {
-					a.history = append(a.history, []rune("▁▂▃▄▅▆▇█")[min(7, int(math.Sqrt(float64(t.peak)/32768)*8))])
+					a.history = append(a.history, math.Min(1, math.Max(t.peak[0], t.peak[1])))
+					if len(a.history) > 1024 {
+						a.history = a.history[len(a.history)-1024:]
+					}
+
 				}
 			}
 		}

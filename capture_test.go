@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"github.com/gen2brain/malgo"
 	"github.com/mewkiz/flac"
+	"math"
 	"testing"
 	"time"
 )
@@ -15,7 +18,7 @@ func TestVirtualMic(t *testing.T) {
 	}
 	defer ctx.Free()
 	defer ctx.Uninit()
-	take, e := start(ctx.Context, t.TempDir())
+	take, e := start(ctx.Context, t.TempDir(), settings{mode: microphone, format: format{1, 16}})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -45,5 +48,38 @@ func TestVirtualMic(t *testing.T) {
 	defer s.Close()
 	if s.Info.NSamples <= n {
 		t.Fatal("resume failed")
+	}
+}
+
+func TestMixedTimeline(t *testing.T) {
+	epoch := time.Now()
+	m := take{mode: both, epoch: epoch, rec: &recording{format: format{2, 24}}}
+	send := func(source int, ms int, l, r float32) {
+		var data []byte
+		for range 480 {
+			for _, v := range []float32{l, r} {
+				data = binary.LittleEndian.AppendUint32(data, math.Float32bits(v))
+			}
+		}
+		m.enqueue(packet{source, epoch.Add(time.Duration(ms) * time.Millisecond), data})
+	}
+	send(0, 10, 0.5, 0.5)
+	send(1, 10, 0.25, -0.25)
+	if e := m.render(480); e != nil {
+		t.Fatal(e)
+	}
+	if !bytes.Equal(m.rec.pending[:6], []byte{0, 0, 48, 0, 0, 16}) {
+		t.Fatal(m.rec.pending[:6])
+	}
+	m.rec.pending = nil
+	for i := 0; i < 6; i++ {
+		send(0, 20+10*i, 0.5, 0.5)
+	}
+	send(1, 70, -0.5, -0.5)
+	if e := m.render(2880); e != nil {
+		t.Fatal(e)
+	}
+	if m.rec.pending[2] != 32 || m.rec.pending[5*480*6+2] != 0 {
+		t.Fatal("loopback gap misaligned")
 	}
 }
