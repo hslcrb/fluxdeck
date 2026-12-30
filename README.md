@@ -2,6 +2,8 @@
 
 <img src="docs/mark.svg" width="72" alt="Fluxdeck">
 
+[쇼케이스](https://dev.fluxdeck.rhee.life) · [Windows 다운로드](https://github.com/hslcrb/fluxdeck/releases/latest/download/fluxdeck.exe)
+
 Windows x64용 터미널 음악 플레이어. 설치 없이 로컬 FLAC 폴더를 재생합니다.
 
 ## 시작하기
