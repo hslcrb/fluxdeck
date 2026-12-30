@@ -27,3 +27,9 @@ Linux 빌드는 ALSA 개발 라이브러리의 심볼릭 링크 대상이 없어
 ## 05 / Cloudflare 배포
 
 공개 주소는 dev.fluxdeck.rhee.life로 정했다. 정적 웹 페이지와 Windows 릴리즈의 배포 주기는 다르다. HTML과 로고는 main 브랜치에서 갱신하고 버전별 실행 파일은 SHA-256으로 무결성을 확인한다. Cloudflare에서 제공하는 다운로드도 같은 방식으로 검증한다.
+
+## 06 / 첫 공개 릴리즈
+
+GitHub 초기 README 커밋과 개발 이력을 병합한 뒤 v0.1.0을 공개했다. 릴리즈에서 EXE와 체크섬, 의존성 라이선스를 다시 내려받았다. EXE의 SHA-256은 fef45f9e13422a6235038437c1634f6ba3046debfbd319114d890a01b29ec103으로 로컬 빌드와 일치했다.
+
+Cloudflare Pages의 프로덕션 브랜치는 main이다. 푸시할 때 sh build-site.sh가 public 폴더에 HTML과 로고, 개발기와 해당 커밋의 소스 ZIP을 모은다. 실행 파일과 체크섬은 GitHub 최신 정식 릴리즈로 연결한다.

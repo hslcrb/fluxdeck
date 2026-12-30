@@ -8,7 +8,7 @@
 .console{max-width:800px;margin:54px auto 0;text-align:left;border:1px solid #39494a;background:#0d1216;box-shadow:0 20px 85px #0009;border-radius:14px;overflow:hidden}.bar{padding:11px 20px;background:#171f23;color:#aec0c1;font-size:12px}.bar i{font-style:normal;letter-spacing:5px;color:#637070}.inside{padding:26px 32px}.bright,#time{color:var(--m)}#song{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:18px}#wave{height:84px;display:flex;gap:3px;align-items:center}#wave b{flex:1;background:#304542;border-radius:1px}button{background:none;border:none;padding:5px;color:#bed0d0}#play{background:var(--m);color:#08100e;border-radius:5px;padding:6px 15px}.controls{justify-content:center;gap:26px}.hint{font-size:12px;color:var(--g);margin:14px 0 0}article{max-width:800px;margin:auto;border-top:1px solid #293234;padding:44px 0}h2{font-size:29px;letter-spacing:-1px;margin:8px 0}code{display:block;background:#141b1f;padding:18px;color:var(--m);border-radius:8px;overflow:auto}dl{display:grid;grid-template-columns:1fr 1fr;gap:12px}dt{color:var(--m)}dd{margin:0}footer{padding:32px 0;border-top:1px solid #293234}
 @media(max-width:650px){header{height:68px}section{padding:58px 0 36px}section p{font-size:15px}.inside{padding:20px 16px}.controls{gap:10px}.btn,label{padding:12px;font-size:13px}.console{margin-top:36px}#wave{gap:1px}.bar{padding:10px}nav{gap:12px;font-size:13px}.bar i{display:none}canvas{opacity:.55}.row{gap:8px}footer{font-size:12px}}
 </style>
-<header><strong><img src="mark.svg" width="30" alt="">Fluxdeck</strong><nav><a href="#start">시작하기</a><a href="#keys">단축키</a><a href="DEVLOG.md">개발기 ↗</a></nav></header>
+<header><strong><img src="mark.svg" width="30" alt="">Fluxdeck</strong><nav><a href="#start">시작하기</a><a href="#keys">단축키</a><a href="https://github.com/hslcrb/fluxdeck/blob/main/DEVLOG.md">개발기 ↗</a></nav></header>
 <canvas aria-hidden="true"></canvas>
 <main><section><small>V0.1.0 &nbsp; / &nbsp; WINDOWS X64</small><h1>Fluxdeck<span>.</span></h1>
 <p>터미널에서 듣는 FLAC. 폴더를 열고 키보드로 재생하세요.</p>
@@ -22,7 +22,7 @@
 <div class="hint" id="hint" aria-live="polite">무음 시뮬레이션 · 내 FLAC을 열면 이 브라우저에서만 재생됩니다.</div></section>
 <article id="start"><small>01 / QUICK START</small><h2>음악 폴더에서 바로 시작</h2><p>Windows Terminal에서 다운로드한 파일이 있는 폴더로 이동해 실행하세요. 폴더와 하위 폴더의 FLAC을 파일명 순서로 재생합니다.</p><code>.&#92;fluxdeck.exe "$HOME&#92;Music"</code><p>MP3와 WAV도 함께 들으려면 경로 앞에 <b>-all</b>을 추가하세요. 출력은 48 kHz, 16비트 스테레오입니다.</p><a class="bright" href="SHA256SUMS.txt">SHA-256 확인 ↗</a></article>
 <article id="keys"><small>02 / KEYBOARD</small><h2>손끝에서 바꾸는 트랙</h2><dl><dt>↑ ↓ / Enter</dt><dd>목록 탐색 / 재생</dd><dt>Space</dt><dd>일시정지 / 재개</dd><dt>← →</dt><dd>5초 이동</dd><dt>+ −</dt><dd>음량 조절</dd><dt>N / P</dt><dd>다음 곡 / 이전 곡</dd><dt>R / Q</dt><dd>한 곡 반복 / 종료</dd></dl></article>
-<footer>Fluxdeck · v0.1.0<a href="source.zip">소스 코드 다운로드 ↓</a></footer></main>
+<footer><a href="https://github.com/hslcrb/fluxdeck">GitHub ↗</a> <a href="https://github.com/hslcrb/fluxdeck/releases/tag/v0.1.0">v0.1.0</a><a href="source.zip">소스 코드 다운로드 ↓</a></footer></main>
 <script>
 const $=s=>document.querySelector(s),canvas=$('canvas'),ctx=canvas.getContext('2d')
 function field(){
