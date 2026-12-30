@@ -15,15 +15,24 @@ import (
 const rate = 48000
 const block = 4096
 
-// FLAC fixed-block stream, mono signed 16-bit little-endian input.
+// FLAC fixed-block stream, interleaved signed 16/24-bit little-endian input.
+type format struct{ channels, depth int }
+
+func (f format) stride() int { return f.channels * f.depth / 8 }
+
 type recording struct {
+	format
 	f       *os.File
 	samples uint64
 	sum     hash.Hash
 	pending []byte
 }
 
-func create(dir string) (*recording, error) {
+func create(dir string) (*recording, error) { return newRecording(dir, format{1, 16}) }
+func newRecording(dir string, fmtIn format) (*recording, error) {
+	if (fmtIn.channels != 1 && fmtIn.channels != 2) || (fmtIn.depth != 16 && fmtIn.depth != 24) {
+		return nil, fmt.Errorf("invalid format")
+	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
@@ -40,7 +49,7 @@ func create(dir string) (*recording, error) {
 		if e != nil {
 			return nil, e
 		}
-		r := &recording{f: f, sum: md5.New()}
+		r := &recording{format: fmtIn, f: f, sum: md5.New()}
 		if e = r.header(false); e != nil {
 			f.Close()
 			os.Remove(f.Name())
@@ -56,7 +65,7 @@ func (r *recording) header(final bool) error {
 	b[7] = 34
 	binary.BigEndian.PutUint16(b[8:], block)
 	binary.BigEndian.PutUint16(b[10:], block)
-	binary.BigEndian.PutUint64(b[18:], rate<<44|15<<36|r.samples)
+	binary.BigEndian.PutUint64(b[18:], rate<<44|uint64(r.channels-1)<<41|uint64(r.depth-1)<<36|r.samples)
 	if final {
 		copy(b[26:], r.sum.Sum(nil))
 	}
@@ -68,12 +77,12 @@ func (r *recording) header(final bool) error {
 }
 func (r *recording) write(p []byte) error {
 	r.pending = append(r.pending, p...)
-	for len(r.pending) >= 2*block {
-		if e := r.frame(r.pending[:2*block]); e != nil {
+	for len(r.pending) >= r.stride()*block {
+		if e := r.frame(r.pending[:r.stride()*block]); e != nil {
 			r.pending = nil
 			return e
 		}
-		r.pending = r.pending[2*block:]
+		r.pending = r.pending[r.stride()*block:]
 	}
 	return nil
 }
@@ -131,14 +140,29 @@ func crc(data []byte, width uint, poly uint16) uint16 {
 	return v
 }
 func (r *recording) frame(p []byte) error {
-	n := len(p) / 2
-	if n == 0 || len(p)%2 != 0 || r.samples+uint64(n) >= 1<<36 {
+	n := len(p) / r.stride()
+	if n == 0 || len(p)%r.stride() != 0 || r.samples+uint64(n) >= 1<<36 {
 		return fmt.Errorf("invalid FLAC frame or recording limit reached")
 	}
-	b := append([]byte{0xff, 0xf8, 0x7a, 0x08}, number(r.samples/block)...)
+	b := append([]byte{0xff, 0xf8, 0x7a, byte((r.channels-1)<<4 | r.depth/2)}, number(r.samples/block)...)
 	b = binary.BigEndian.AppendUint16(b, uint16(n-1))
 	b = append(b, byte(crc(b, 8, 7)))
-	b = compress(b, p)
+	w := bitstream{data: b}
+	for ch := 0; ch < r.channels; ch++ {
+		var samples [block]int32
+		for i := 0; i < n; i++ {
+			off := i*r.stride() + ch*r.depth/8
+			v := int32(binary.LittleEndian.Uint16(p[off:]))
+			if r.depth == 24 {
+				v |= int32(int8(p[off+2])) << 16
+			} else {
+				v = int32(int16(v))
+			}
+			samples[i] = v
+		}
+		w.channel(samples[:n], r.depth)
+	}
+	b = w.data
 	b = binary.BigEndian.AppendUint16(b, crc(b, 16, 0x8005))
 	if _, e := r.f.Write(b); e != nil {
 		return e
@@ -148,50 +172,57 @@ func (r *recording) frame(p []byte) error {
 	return nil
 }
 
-// First-order fixed predictor with a single Rice partition. Switch to
-// verbatim PCM when prediction would increase the encoded size.
-func compress(b, p []byte) []byte {
-	n := len(p) / 2
-	prev := int32(int16(binary.LittleEndian.Uint16(p)))
+// FLAC only pads after the last channel, never between subframes.
+type bitstream struct {
+	data []byte
+	used int
+}
+
+func (w *bitstream) put(v uint32, n int) {
+	for n > 0 {
+		if w.used == 0 {
+			w.data = append(w.data, 0)
+		}
+		take := min(n, 8-w.used)
+		n -= take
+		w.data[len(w.data)-1] |= byte(v>>n&((1<<take)-1)) << (8 - w.used - take)
+		w.used = (w.used + take) % 8
+	}
+}
+func (w *bitstream) channel(x []int32, depth int) {
 	var residual [block]uint32
 	var total uint64
-	for i := 1; i < n; i++ {
-		x := int32(int16(binary.LittleEndian.Uint16(p[2*i:])))
-		d := x - prev
-		prev = x
-		residual[i] = uint32((d << 1) ^ (d >> 31))
+	for i := 1; i < len(x); i++ {
+		d := x[i] - x[i-1]
+		residual[i] = uint32(d<<1 ^ d>>31)
 		total += uint64(residual[i])
 	}
 	if total == 0 {
-		return append(b, 0, p[1], p[0])
+		w.put(0, 8)
+		w.put(uint32(x[0]), depth)
+		return
 	}
-	k := min(14, max(0, bits.Len64(total/uint64(n-1))-1))
-	cost := 26 + (n-1)*(k+1)
-	for _, v := range residual[1:n] {
+	// Rice2 allows larger residuals for 24-bit sources.
+	k := min(30, max(0, bits.Len64(total/uint64(len(x)-1))-1))
+	cost := depth + 11 + (len(x)-1)*(k+1)
+	for _, v := range residual[1:len(x)] {
 		cost += int(v >> k)
 	}
-	if cost >= 16*n {
-		b = append(b, 2)
-		for i := 0; i < len(p); i += 2 {
-			b = append(b, p[i+1], p[i])
+	if cost >= len(x)*depth {
+		w.put(2, 8)
+		for _, v := range x {
+			w.put(uint32(v), depth)
 		}
-		return b
+		return
 	}
-	b = append(b, 0x12, p[1], p[0])
-	start := len(b)
-	b = append(b, make([]byte, (cost-16+7)/8)...)
-	pos := 0
-	put := func(v uint32, count int) {
-		for j := count - 1; j >= 0; j-- {
-			b[start+pos/8] |= byte(v>>j&1) << (7 - pos%8)
-			pos++
-		}
+	w.put(0x12, 8)
+	w.put(uint32(x[0]), depth)
+	w.put(1, 2)
+	w.put(0, 4)
+	w.put(uint32(k), 5)
+	for _, v := range residual[1:len(x)] {
+		w.put(0, int(v>>k))
+		w.put(1, 1)
+		w.put(v, k)
 	}
-	put(uint32(k), 10)
-	for _, v := range residual[1:n] {
-		pos += int(v >> k)
-		put(1, 1)
-		put(v, k)
-	}
-	return b
 }
