@@ -53,7 +53,7 @@ func TestVirtualMic(t *testing.T) {
 
 func TestMixedTimeline(t *testing.T) {
 	epoch := time.Now()
-	m := take{mode: both, epoch: epoch, rec: &recording{format: format{2, 24}}}
+	m := take{gain: [2]float64{0.5, 0.5}, mode: both, epoch: epoch, rec: &recording{format: format{2, 24}}}
 	send := func(source int, ms int, l, r float32) {
 		var data []byte
 		for range 480 {

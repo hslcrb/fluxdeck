@@ -23,8 +23,20 @@ var modes = []string{"Mic + System", "Mic only", "System only"}
 
 type settings struct {
 	format
-	mode int
-	mic  *malgo.DeviceID
+	mode      int
+	mic       *malgo.DeviceID
+	split     bool
+	mix, solo [2]int
+}
+
+func defaultSettings() settings {
+	return settings{format: format{2, 24}, mix: [2]int{50, 50}, solo: [2]int{100, 100}}
+}
+func (o *settings) gains() *[2]int {
+	if o.mode == both {
+		return &o.mix
+	}
+	return &o.solo
 }
 
 type packet struct {
@@ -38,17 +50,22 @@ type track struct {
 	frames []stereo
 }
 type take struct {
-	rec      *recording
-	devices  []*malgo.Device
-	queue    chan packet
-	overflow chan struct{}
-	paused   bool
-	mode     int
-	epoch    time.Time
-	cursor   int64
-	tracks   [2]track
-	levels   [2]float64
-	peak     stereo
+	rec          *recording
+	stems        [2]*recording
+	gain, target [2]float64
+	ramp         [2]int
+	clipUntil    time.Time
+	writeErr     error
+	devices      []*malgo.Device
+	queue        chan packet
+	overflow     chan struct{}
+	paused       bool
+	mode         int
+	epoch        time.Time
+	cursor       int64
+	tracks       [2]track
+	levels       [2]float64
+	peak         stereo
 }
 
 func (t *take) receiver(source int) malgo.DataProc {
@@ -105,13 +122,18 @@ func start(ctx malgo.Context, dir string, opt settings) (*take, error) {
 			return nil, e
 		}
 	}
-	r, e := newRecording(dir, opt.format)
+	group, e := openGroup(dir, opt.format, opt.mode == both && opt.split, time.Now())
 	if e != nil {
 		return nil, e
 	}
-	t.rec = r
+	t.rec = group[0]
+	t.stems = [2]*recording{group[1], group[2]}
+	for j, g := range opt.gains() {
+		t.gain[j] = float64(g) / 100
+		t.target[j] = t.gain[j]
+	}
 	if e = t.resume(); e != nil {
-		r.finish()
+		t.finishFiles()
 		return nil, e
 	}
 	ok = true
@@ -178,45 +200,94 @@ func abs64(x int64) int64 {
 	return x
 }
 
-func (t *take) render(n int) error {
-	f := t.rec.format
-	pcm := make([]byte, 0, n*f.stride())
+func (t *take) setVolume(j, percent int) {
+	t.target[j] = float64(percent) / 100
+	t.ramp[j] = rate / 200 // 5 ms to avoid clicks
+}
+
+func (f format) appendPCM(p []byte, s stereo) []byte {
 	scale := float64(int64(1) << (f.depth - 1))
+	if f.channels == 1 {
+		s[0] = (s[0] + s[1]) * 0.5
+	}
+	for c := 0; c < f.channels; c++ {
+		v := int32(max(-scale, min(scale-1, math.Round(s[c]*scale))))
+		p = append(p, byte(v), byte(v>>8))
+		if f.depth == 24 {
+			p = append(p, byte(v>>16))
+		}
+	}
+	return p
+}
+func (t *take) outputs() [3]*recording { return [3]*recording{t.rec, t.stems[0], t.stems[1]} }
+func (t *take) finishFiles() error {
+	var err error
+	for _, r := range t.outputs() {
+		if r != nil {
+			if e := r.finish(); e != nil {
+				err = errors.Join(err, fmt.Errorf("%s: %w", r.f.Name(), e))
+			}
+		}
+	}
+	return err
+}
+func (t *take) render(n int) error {
+	if t.writeErr != nil {
+		return t.writeErr
+	}
+	f := t.rec.format
+	var pcm [3][]byte
+	for i, r := range t.outputs() {
+		if r != nil {
+			pcm[i] = make([]byte, 0, n*f.stride())
+		}
+	}
 	for i := 0; i < n; i++ {
 		var mix stereo
 		for j := range t.tracks {
-			if i >= len(t.tracks[j].frames) {
-				continue
+			var s stereo
+			if i < len(t.tracks[j].frames) {
+				s = t.tracks[j].frames[i]
 			}
-			s := t.tracks[j].frames[i]
+			// Separate files retain the pre-fader samples, including silent gaps.
+			if t.stems[j] != nil {
+				pcm[j+1] = f.appendPCM(pcm[j+1], s)
+			}
 			t.levels[j] = max(t.levels[j], math.Abs(s[0]), math.Abs(s[1]))
-			for c := range mix {
-				mix[c] += s[c]
+			if t.ramp[j] > 0 {
+				t.gain[j] += (t.target[j] - t.gain[j]) / float64(t.ramp[j])
+				t.ramp[j]--
 			}
-		}
-		if t.mode == both {
-			mix[0] *= 0.5
-			mix[1] *= 0.5
+			for c := range mix {
+				mix[c] += s[c] * t.gain[j]
+			}
 		}
 		if f.channels == 1 {
 			mix[0] = (mix[0] + mix[1]) * 0.5
 			mix[1] = mix[0]
 		}
-		for c := 0; c < f.channels; c++ {
+		for c := range mix {
 			t.peak[c] = max(t.peak[c], math.Abs(mix[c]))
-			v := int32(max(-scale, min(scale-1, math.Round(mix[c]*scale))))
-			pcm = append(pcm, byte(v), byte(v>>8))
-			if f.depth == 24 {
-				pcm = append(pcm, byte(v>>16))
-			}
 		}
+		pcm[0] = f.appendPCM(pcm[0], mix)
+	}
+	if max(t.peak[0], t.peak[1]) > 1 {
+		t.clipUntil = time.Now().Add(time.Second)
 	}
 	for j := range t.tracks {
 		tr := &t.tracks[j]
 		tr.frames = tr.frames[min(n, len(tr.frames)):]
 	}
 	t.cursor += int64(n)
-	return t.rec.write(pcm)
+	for i, r := range t.outputs() {
+		if r != nil {
+			if e := r.write(pcm[i]); e != nil {
+				t.writeErr = fmt.Errorf("%s: %w", r.f.Name(), e)
+				return t.writeErr
+			}
+		}
+	}
+	return nil
 }
 func (t *take) drain(final bool) error {
 	t.peak = stereo{}
@@ -267,5 +338,5 @@ func (t *take) save() error {
 		err = t.pause()
 	}
 	t.closeDevices()
-	return errors.Join(err, t.rec.finish())
+	return errors.Join(err, t.finishFiles())
 }

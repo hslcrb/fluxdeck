@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 type app struct {
 	dir, message, last string
@@ -45,6 +45,9 @@ func (a *app) stop(cause error) {
 		}
 	} else {
 		a.message = "Saved  /  " + a.last
+		if t.stems[0] != nil {
+			a.message = "Saved 3 FLAC · " + a.last
+		}
 	}
 }
 func (a *app) draw(s tcell.Screen) {
@@ -109,7 +112,7 @@ func (a *app) draw(s tcell.Screen) {
 	line(4, gray, fmt.Sprintf("FLAC   48 kHz   %d bit   %s", a.opt.depth, []string{"", "Mono", "Stereo"}[a.opt.channels]))
 	for j, label := range []string{"MIC", "SYS"} {
 		level := levels[j]
-		bars := w - 21
+		bars := w - 32
 		db := 20 * math.Log10(max(0.000001, level))
 		fill := max(0, min(bars, int((60+db)*float64(bars)/60)))
 		col := int32(mint)
@@ -123,7 +126,22 @@ func (a *app) draw(s tcell.Screen) {
 		if level == 0 {
 			reading = "    −∞ dBFS"
 		}
-		line(6+j, col, label+"  "+strings.Repeat("━", fill)+strings.Repeat("·", bars-fill)+" "+reading)
+		key := []string{"1/2", "3/4"}[j]
+		if (j == 0 && a.opt.mode == system) || (j == 1 && a.opt.mode == microphone) {
+			line(6+j, gray, label+"  OFF")
+			continue
+		}
+		line(6+j, col, fmt.Sprintf("%s %3d%% %s  ", label, a.opt.gains()[j], key)+strings.Repeat("━", fill)+strings.Repeat("·", bars-fill)+" "+reading)
+	}
+	if a.opt.mode == both {
+		text := "MIX only"
+		if a.opt.split {
+			text = "MIX + MIC + SYS · raw even when muted"
+		}
+		line(5, mint, text)
+	}
+	if a.current != nil && time.Now().Before(a.current.clipUntil) {
+		line(8, red, "CLIP · Lower volume")
 	}
 	a.wave(s, base, w-4, 9, h-15)
 	line(h-6, gray, a.dir)
@@ -132,10 +150,11 @@ func (a *app) draw(s tcell.Screen) {
 		col = red
 	}
 	line(h-5, col, a.message)
+	line(h-4, gray, "1/2 Mic −/+   3/4 System −/+   5% steps")
 	line(h-3, white, "R Rec   Space Pause   S Save   Q Quit")
 	if a.current == nil {
 		line(h-2, gray, "M Source   ↑↓ Mic   B Bits   C Channels")
-		line(h-1, gray, "F5 Refresh devices")
+		line(h-1, gray, "F5 Refresh   T Mix / 3 files")
 	} else {
 		line(h-2, gray, filepath.Base(a.current.rec.f.Name()))
 	}
@@ -153,6 +172,22 @@ func (a *app) refresh(ctx malgo.Context) {
 	a.message = fmt.Sprintf("%d microphones · Auto selected", len(mics))
 }
 func (a *app) configure(ctx malgo.Context, k *tcell.EventKey) {
+	if key := k.Rune(); key >= '1' && key <= '4' && k.Key() == tcell.KeyRune {
+		j := int(key-'1') / 2
+		if (j == 0 && a.opt.mode == system) || (j == 1 && a.opt.mode == microphone) {
+			return
+		}
+		step := 5
+		if key == '1' || key == '3' {
+			step = -5
+		}
+		g := a.opt.gains()
+		g[j] = min(200, max(0, g[j]+step))
+		if a.current != nil {
+			a.current.setVolume(j, g[j])
+		}
+		return
+	}
 	if a.current != nil {
 		return
 	}
@@ -175,6 +210,12 @@ func (a *app) configure(ctx malgo.Context, k *tcell.EventKey) {
 		}
 	default:
 		switch strings.ToLower(string(k.Rune())) {
+		case "t":
+			if a.opt.mode != both {
+				a.message = "M · Select Mic + System first"
+				return
+			}
+			a.opt.split = !a.opt.split
 		case "m":
 			a.opt.mode = (a.opt.mode + 1) % 3
 		case "b":
@@ -225,7 +266,7 @@ func run() error {
 		return e
 	}
 	defer s.Fini()
-	a := app{dir: path, opt: settings{format: format{2, 24}, mode: both}}
+	a := app{dir: path, opt: defaultSettings()}
 	if runtime.GOOS != "windows" {
 		a.opt.mode = microphone
 	}

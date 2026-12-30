@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/md5"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -30,32 +31,55 @@ type recording struct {
 
 func create(dir string) (*recording, error) { return newRecording(dir, format{1, 16}) }
 func newRecording(dir string, fmtIn format) (*recording, error) {
-	if (fmtIn.channels != 1 && fmtIn.channels != 2) || (fmtIn.depth != 16 && fmtIn.depth != 24) {
-		return nil, fmt.Errorf("invalid format")
+	out, e := openGroup(dir, fmtIn, false, time.Now())
+	return out[0], e
+}
+
+// Reserve a common basename for the entire take before starting the devices.
+func openGroup(dir string, f format, split bool, now time.Time) ([3]*recording, error) {
+	var empty [3]*recording
+	if (f.channels != 1 && f.channels != 2) || (f.depth != 16 && f.depth != 24) {
+		return empty, fmt.Errorf("invalid format")
 	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, err
+		return empty, err
 	}
-	prefix := time.Now().Format("Fluxdeck-20060102-150405")
+	suffixes := []string{""}
+	if split {
+		suffixes = []string{"-mix", "-mic", "-system"}
+	}
+	prefix := now.Format("Fluxdeck-20060102-150405")
 	for i := 0; ; i++ {
-		name := prefix
+		base := prefix
 		if i > 0 {
-			name += fmt.Sprintf("-%02d", i)
+			base += fmt.Sprintf("-%02d", i)
 		}
-		f, e := os.OpenFile(filepath.Join(dir, name+".flac"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if os.IsExist(e) {
-			continue
+		var out [3]*recording
+		var err error
+		for j, suffix := range suffixes {
+			path := filepath.Join(dir, base+suffix+".flac")
+			var file *os.File
+			file, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err != nil {
+				break
+			}
+			out[j] = &recording{format: f, f: file, sum: md5.New()}
+			if err = out[j].header(false); err != nil {
+				break
+			}
 		}
-		if e != nil {
-			return nil, e
+		if err == nil {
+			return out, nil
 		}
-		r := &recording{format: fmtIn, f: f, sum: md5.New()}
-		if e = r.header(false); e != nil {
-			f.Close()
-			os.Remove(f.Name())
-			return nil, e
+		var cleanup error
+		for _, r := range out {
+			if r != nil {
+				cleanup = errors.Join(cleanup, r.f.Close(), os.Remove(r.f.Name()))
+			}
 		}
-		return r, nil
+		if cleanup != nil || !os.IsExist(err) {
+			return empty, errors.Join(err, cleanup)
+		}
 	}
 }
 func (r *recording) header(final bool) error {
