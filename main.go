@@ -16,9 +16,13 @@ import (
 	"time"
 )
 
-const version = "0.4.0"
+const version = "0.5.0"
 
 type app struct {
+	preferred          string
+	editor             *folderEditor
+	pasting            bool
+	notice             string
 	dir, message, last string
 	current            *take
 	history            []float64
@@ -75,6 +79,11 @@ func (a *app) draw(s tcell.Screen) {
 			x += width
 		}
 	}
+	s.HideCursor()
+	if a.editor != nil {
+		a.editor.draw(s, line)
+		return
+	}
 	status := "○ READY"
 	c := int32(mint)
 	var count uint64
@@ -104,6 +113,9 @@ func (a *app) draw(s tcell.Screen) {
 	name := "Auto · Windows default"
 	if a.mic > 0 {
 		name = a.mics[a.mic-1].Name()
+	}
+	if a.mic == 0 && a.preferred != "" {
+		name = "Auto · saved mic offline · F5 retry"
 	}
 	if a.opt.mode == system {
 		name = "Off"
@@ -144,17 +156,20 @@ func (a *app) draw(s tcell.Screen) {
 		line(8, red, "CLIP · Lower volume")
 	}
 	a.wave(s, base, w-4, 9, h-15)
-	line(h-6, gray, a.dir)
+	line(h-6, gray, tailText(a.dir, w-4))
 	col := int32(mint)
 	if a.failed {
 		col = red
 	}
 	line(h-5, col, a.message)
+	if a.notice != "" {
+		line(1, red, a.notice)
+	}
 	line(h-4, gray, "1/2 Mic −/+   3/4 System −/+   5% steps")
 	line(h-3, white, "R Rec   Space Pause   S Save   Q Quit")
 	if a.current == nil {
 		line(h-2, gray, "M Source   ↑↓ Mic   B Bits   C Channels")
-		line(h-1, gray, "F5 Refresh   T Mix / 3 files")
+		line(h-1, gray, "D Folder   F5 Refresh   T Mix / 3 files")
 	} else {
 		line(h-2, gray, filepath.Base(a.current.rec.f.Name()))
 	}
@@ -162,14 +177,10 @@ func (a *app) draw(s tcell.Screen) {
 }
 func (a *app) refresh(ctx malgo.Context) {
 	mics, err := ctx.Devices(malgo.Capture)
-	a.mics = mics
-	a.mic = 0
-	a.opt.mic = nil
+	a.restoreMic(mics)
 	if err != nil {
-		a.message = "Mic list unavailable · Auto selected"
-		return
+		a.message = "Mic list unavailable · F5 retry"
 	}
-	a.message = fmt.Sprintf("%d microphones · Auto selected", len(mics))
 }
 func (a *app) configure(ctx malgo.Context, k *tcell.EventKey) {
 	if key := k.Rune(); key >= '1' && key <= '4' && k.Key() == tcell.KeyRune {
@@ -202,7 +213,9 @@ func (a *app) configure(ctx malgo.Context, k *tcell.EventKey) {
 		}
 		a.mic = (a.mic + len(a.mics) + 1 + step) % (len(a.mics) + 1)
 		a.opt.mic = nil
+		a.preferred = ""
 		if a.mic > 0 {
+			a.preferred = a.mics[a.mic-1].ID.String()
 			a.opt.mic = &a.mics[a.mic-1].ID
 		}
 		if a.opt.mode == system {
@@ -210,6 +223,9 @@ func (a *app) configure(ctx malgo.Context, k *tcell.EventKey) {
 		}
 	default:
 		switch strings.ToLower(string(k.Rune())) {
+		case "d":
+			a.editor = &folderEditor{text: []rune(a.dir), cursor: len([]rune(a.dir)), selected: true}
+			return
 		case "t":
 			if a.opt.mode != both {
 				a.message = "M · Select Mic + System first"
@@ -229,12 +245,12 @@ func (a *app) configure(ctx malgo.Context, k *tcell.EventKey) {
 	a.failed = false
 	a.message = "R to start · " + modes[a.opt.mode]
 }
-func run() error {
+func run() (result error) {
 	home, e := os.UserHomeDir()
 	if e != nil {
 		return e
 	}
-	dir := flag.String("out", filepath.Join(home, "Music", "Fluxdeck"), "recording directory")
+	dir := flag.String("out", "", "set and remember the recording directory")
 	ver := flag.Bool("version", false, "print version")
 	flag.Parse()
 	if *ver {
@@ -244,9 +260,25 @@ func run() error {
 	if flag.NArg() != 0 {
 		return errors.New("use -out <directory> to choose a recording folder")
 	}
-	path, e := filepath.Abs(*dir)
+	configDir, e := os.UserConfigDir()
 	if e != nil {
 		return e
+	}
+	configPath := filepath.Join(configDir, "Fluxdeck", "settings.json")
+	a := app{dir: filepath.Join(home, "Music", "Fluxdeck"), opt: defaultSettings()}
+	if runtime.GOOS != "windows" {
+		a.opt.mode = microphone
+	}
+	if err := a.load(configPath); err != nil {
+		a.notice = "Settings: " + err.Error()
+	}
+	last := a.snapshot()
+	if *dir != "" {
+		path, err := checkFolder(*dir)
+		if err != nil {
+			return err
+		}
+		a.dir = path
 	}
 	var backends []malgo.Backend
 	if runtime.GOOS == "windows" {
@@ -266,11 +298,24 @@ func run() error {
 		return e
 	}
 	defer s.Fini()
-	a := app{dir: path, opt: defaultSettings()}
-	if runtime.GOOS != "windows" {
-		a.opt.mode = microphone
-	}
+	s.EnablePaste()
 	a.refresh(ctx.Context)
+	if _, err := os.Stat(a.dir); err != nil {
+		a.message = "Folder offline or new · D to change"
+	}
+	writer := newSaver(configPath)
+	syncSettings := func() {
+		if p := a.snapshot(); p != last {
+			writer.submit(p)
+			last = p
+		}
+	}
+	defer func() {
+		syncSettings()
+		if err := writer.close(); err != nil {
+			result = errors.Join(result, fmt.Errorf("settings not saved: %w", err))
+		}
+	}()
 	events := make(chan tcell.Event, 8)
 	quit := make(chan struct{})
 	defer close(quit)
@@ -282,9 +327,15 @@ func run() error {
 	defer timer.Stop()
 	defer a.stop(nil)
 	for {
+		syncSettings()
 		a.draw(s)
 		exit := false
 		select {
+		case err := <-writer.status:
+			a.notice = ""
+			if err != nil {
+				a.notice = "Settings not saved: " + err.Error()
+			}
 		case <-interrupt:
 			exit = true
 		case ev, ok := <-events:
@@ -293,9 +344,18 @@ func run() error {
 				break
 			}
 			switch k := ev.(type) {
+			case *tcell.EventPaste:
+				a.pasting = k.Start()
 			case *tcell.EventResize:
 				s.Sync()
 			case *tcell.EventKey:
+				if a.editor != nil && k.Key() != tcell.KeyCtrlC {
+					a.editFolder(k)
+					continue
+				}
+				if a.pasting {
+					continue
+				}
 				a.configure(ctx.Context, k)
 				if k.Key() == tcell.KeyCtrlC || k.Key() == tcell.KeyEscape {
 					exit = true
@@ -305,7 +365,7 @@ func run() error {
 					if a.current == nil {
 						a.history = nil
 						a.message = ""
-						a.current, e = start(ctx.Context, path, a.opt)
+						a.current, e = start(ctx.Context, a.dir, a.opt)
 						a.failed = e != nil
 						if e != nil {
 							a.message = e.Error()
