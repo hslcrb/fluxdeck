@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fluxdeck — 터미널에서 듣는 FLAC</title>
+<meta name="description" content="폴더 하나로 시작하는 Windows용 터미널 음악 플레이어.">
+<link rel="icon" href="mark.svg">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#080b0e;color:#edf5f3;font:15px/1.6 system-ui,sans-serif;--m:#8affe0;--g:#9caeae}header,footer,.row,nav{display:flex;align-items:center;justify-content:space-between;gap:18px}header,footer,main{width:min(1100px,91%);margin:auto}header{height:84px;border-bottom:1px solid #ffffff1c}strong{display:flex;gap:10px;align-items:center;font-size:20px;letter-spacing:-1px}a,button,label{color:inherit;text-decoration:none;cursor:pointer}nav,footer{font-size:14px;color:var(--g)}a:hover,button:hover,label:hover{color:var(--m)}main{position:relative}canvas{position:absolute;left:0;top:84px;width:100%;height:600px;z-index:-1}section{text-align:center;padding:76px 0 64px}.mono,small,button,.console,code{font:14px/1.6 'Cascadia Mono',Consolas,monospace}small{color:var(--m);letter-spacing:2px;font-size:12px}h1{font-size:clamp(66px,11vw,142px);line-height:1;margin:16px auto 18px;letter-spacing:-.085em;font-weight:700}h1 span{color:var(--m)}p{color:var(--g);word-break:keep-all}section p{font-size:18px;margin:0 0 28px;color:#c2d0cf}.btn,label{display:inline-flex;align-items:center;justify-content:center;border-radius:8px;padding:13px 22px;background:var(--m);color:#07110e;font-weight:700}.btn:hover{color:#000;background:#baffed}label{margin-left:8px;background:#101619;color:#eef;border:1px solid #354241;padding:12px 20px}input{position:absolute;opacity:0;width:1px}label:focus-within{outline:2px solid white}
+.console{max-width:800px;margin:54px auto 0;text-align:left;border:1px solid #39494a;background:#0d1216;box-shadow:0 20px 85px #0009;border-radius:14px;overflow:hidden}.bar{padding:11px 20px;background:#171f23;color:#aec0c1;font-size:12px}.bar i{font-style:normal;letter-spacing:5px;color:#637070}.inside{padding:26px 32px}.bright,#time{color:var(--m)}#song{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:18px}#wave{height:84px;display:flex;gap:3px;align-items:center}#wave b{flex:1;background:#304542;border-radius:1px}button{background:none;border:none;padding:5px;color:#bed0d0}#play{background:var(--m);color:#08100e;border-radius:5px;padding:6px 15px}.controls{justify-content:center;gap:26px}.hint{font-size:12px;color:var(--g);margin:14px 0 0}article{max-width:800px;margin:auto;border-top:1px solid #293234;padding:44px 0}h2{font-size:29px;letter-spacing:-1px;margin:8px 0}code{display:block;background:#141b1f;padding:18px;color:var(--m);border-radius:8px;overflow:auto}dl{display:grid;grid-template-columns:1fr 1fr;gap:12px}dt{color:var(--m)}dd{margin:0}footer{padding:32px 0;border-top:1px solid #293234}
+@media(max-width:650px){header{height:68px}section{padding:58px 0 36px}section p{font-size:15px}.inside{padding:20px 16px}.controls{gap:10px}.btn,label{padding:12px;font-size:13px}.console{margin-top:36px}#wave{gap:1px}.bar{padding:10px}nav{gap:12px;font-size:13px}.bar i{display:none}canvas{opacity:.55}.row{gap:8px}footer{font-size:12px}}
+</style>
+<header><strong><img src="mark.svg" width="30" alt="">Fluxdeck</strong><nav><a href="#start">시작하기</a><a href="#keys">단축키</a><a href="DEVLOG.md">개발기 ↗</a></nav></header>
+<canvas aria-hidden="true"></canvas>
+<main><section><small>V0.1.0 &nbsp; / &nbsp; WINDOWS X64</small><h1>Fluxdeck<span>.</span></h1>
+<p>터미널에서 듣는 FLAC. 폴더를 열고 키보드로 재생하세요.</p>
+<a class="btn" href="fluxdeck.exe" download>↓　Windows용 다운로드</a>
+<label>내 FLAC 열기<input type="file" accept=".flac,audio/flac"></label>
+<div class="console">
+<div class="bar row"><i>●●●</i><span>fluxdeck.exe　~ / Music</span><span id="mode">SILENT DEMO</span></div>
+<div class="inside"><div class="row"><span id="song"></span><span id="time"></span></div>
+<div id="wave"></div>
+<div class="row controls"><button id="prev">← 5s</button><button id="play">Ⅱ Pause</button><button id="next">5s →</button></div></div></div>
+<div class="hint" id="hint" aria-live="polite">무음 시뮬레이션 · 내 FLAC을 열면 이 브라우저에서만 재생됩니다.</div></section>
+<article id="start"><small>01 / QUICK START</small><h2>음악 폴더에서 바로 시작</h2><p>Windows Terminal에서 다운로드한 파일이 있는 폴더로 이동해 실행하세요. 폴더와 하위 폴더의 FLAC을 파일명 순서로 재생합니다.</p><code>.&#92;fluxdeck.exe "$HOME&#92;Music"</code><p>MP3와 WAV도 함께 들으려면 경로 앞에 <b>-all</b>을 추가하세요. 출력은 48 kHz, 16비트 스테레오입니다.</p><a class="bright" href="SHA256SUMS.txt">SHA-256 확인 ↗</a></article>
+<article id="keys"><small>02 / KEYBOARD</small><h2>손끝에서 바꾸는 트랙</h2><dl><dt>↑ ↓ / Enter</dt><dd>목록 탐색 / 재생</dd><dt>Space</dt><dd>일시정지 / 재개</dd><dt>← →</dt><dd>5초 이동</dd><dt>+ −</dt><dd>음량 조절</dd><dt>N / P</dt><dd>다음 곡 / 이전 곡</dd><dt>R / Q</dt><dd>한 곡 반복 / 종료</dd></dl></article>
+<footer>Fluxdeck · v0.1.0<a href="source.zip">소스 코드 다운로드 ↓</a></footer></main>
+<script>
+const $=s=>document.querySelector(s),canvas=$('canvas'),ctx=canvas.getContext('2d')
+function field(){
+ const w=canvas.width=innerWidth*2;canvas.height=1200
+ for(let i=0;i<48;i++){
+ ctx.beginPath()
+ for(let x=0;x<=w;x+=3){
+ let u=x/w, t=i/48, amp=Math.pow(Math.abs(u-.5)*2,2)
+ let y=790+i*8-amp*(360+190*Math.sin(17*u+2*t)+110*Math.cos(25*u-3*t)+55*Math.sin(36*u+t))
+ ctx.lineTo(x,y)}
+ ctx.strokeStyle='rgba(97,255,211,'+(.47*(1-i/50))+')';ctx.lineWidth=1.5;ctx.stroke()
+ }}
+field();addEventListener('resize',field)
+const audio=new Audio(), bars=Array.from({length:110},()=>$('#wave').appendChild(document.createElement('b')))
+let local=false,paused=false,position=37,previous=performance.now(),analyser,data
+$('#song').textContent='01   Northern Lights.flac'
+function toggle(){if(local){if(audio.paused)audio.play().catch(fail);else audio.pause()}else paused=!paused}
+function seek(step){if(local){if(isFinite(audio.duration))audio.currentTime=Math.max(0,audio.currentTime+step)}else position=Math.max(0,Math.min(211,position+step))}
+function fail(){$('#hint').textContent='이 파일을 재생할 수 없습니다. 다른 FLAC을 선택하세요.'}
+$('input').onchange=async e=>{
+ let file=e.target.files[0];if(!file)return
+ if(local)URL.revokeObjectURL(audio.src)
+ local=true;audio.src=URL.createObjectURL(file);$('#song').textContent=file.name;$('#mode').textContent='LOCAL';$('#hint').textContent='로컬 재생 · Space로 일시정지, 방향키로 5초 이동'
+ try{if(!analyser&&window.AudioContext){let ac=new AudioContext();analyser=ac.createAnalyser();analyser.fftSize=512;data=new Uint8Array(256);ac.createMediaElementSource(audio).connect(analyser).connect(ac.destination);await ac.resume()}await audio.play()}catch{fail()}
+}
+$('#play').onclick=toggle;$('#prev').onclick=()=>seek(-5);$('#next').onclick=()=>seek(5)
+addEventListener('keydown',e=>{if(e.target.matches('input,button,a')||e.repeat)return
+ if(['Space','ArrowRight','ArrowLeft'].includes(e.code)){e.preventDefault();e.code==='Space'?toggle():seek(e.code==='ArrowRight'?5:-5)}})
+function frame(){
+ let now=performance.now();if(!local&&!paused)position=(position+(now-previous)/1000)%212;previous=now
+ let p=local?audio.currentTime:position,len=local?audio.duration:212
+ $('#time').textContent=[Math.floor(p/60),Math.floor(p%60)].map(n=>String(n).padStart(2,'0')).join(':')
+ $('#play').textContent=(local?audio.paused:paused)?'▶ Play':'Ⅱ Pause'
+ if(analyser)analyser.getByteFrequencyData(data)
+ bars.forEach((b,i)=>{b.style.height=4+(analyser?data[i]*.28:68*Math.abs(Math.cos(i*.17)*Math.sin(i*1.42+p*.6))**.65)+'px';b.style.background=i/110<p/len?'#8affe0':'#344c49'})
+}
+frame();setInterval(frame,80)
+</script></html>
