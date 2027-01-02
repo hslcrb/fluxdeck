@@ -23,10 +23,10 @@ var modes = []string{"Mic + System", "Mic only", "System only"}
 
 type settings struct {
 	format
-	mode      int
-	mic       *malgo.DeviceID
-	split     bool
-	mix, solo [2]int
+	mode        int
+	mic, output *malgo.DeviceID
+	split       bool
+	mix, solo   [2]int
 }
 
 func defaultSettings() settings {
@@ -50,22 +50,28 @@ type track struct {
 	frames []stereo
 }
 type take struct {
-	rec          *recording
-	stems        [2]*recording
-	gain, target [2]float64
-	ramp         [2]int
-	clipUntil    time.Time
-	writeErr     error
-	devices      []*malgo.Device
-	queue        chan packet
-	overflow     chan struct{}
-	paused       bool
-	mode         int
-	epoch        time.Time
-	cursor       int64
-	tracks       [2]track
-	levels       [2]float64
-	peak         stereo
+	rec                    *recording
+	stems                  [2]*recording
+	gain, target           [2]float64
+	ramp                   [2]int
+	clipUntil              time.Time
+	writeErr               error
+	devices                [2]*malgo.Device
+	active                 [2]bool
+	lastPacket, lastSignal [2]time.Time
+	segmentStarted         bool
+	signal                 [2]bool
+	audible                bool
+	warning                string
+	queue                  chan packet
+	overflow               chan struct{}
+	paused                 bool
+	mode                   int
+	epoch                  time.Time
+	cursor                 int64
+	tracks                 [2]track
+	levels                 [2]float64
+	peak                   stereo
 }
 
 func (t *take) receiver(source int) malgo.DataProc {
@@ -92,16 +98,25 @@ func (t *take) open(ctx malgo.Context, source int, id *malgo.DeviceID) error {
 	cfg.SampleRate = rate
 	cfg.Capture.Format = malgo.FormatF32
 	cfg.Capture.Channels = 2
-	cfg.PeriodSizeInMilliseconds = 20
+	// Use the endpoint mix format. Let miniaudio convert to stereo/48 kHz
+	// instead of asking each Windows driver to convert a shared/loopback stream.
+	cfg.Wasapi.NoAutoConvertSRC = 1
+	cfg.Wasapi.NoHardwareOffloading = 1
+	cfg.NoFixedSizedCallback = 1
 	if id != nil {
 		cfg.Capture.DeviceID = id.Pointer()
 		defer C.free(cfg.Capture.DeviceID)
 	}
-	dev, e := malgo.InitDevice(ctx, cfg, malgo.DeviceCallbacks{Data: t.receiver(source)})
+	callbacks := malgo.DeviceCallbacks{Data: t.receiver(source)}
+	dev, e := malgo.InitDevice(ctx, cfg, callbacks)
+	if e != nil {
+		cfg.Wasapi.NoAutoConvertSRC = 0
+		dev, e = malgo.InitDevice(ctx, cfg, callbacks)
+	}
 	if e != nil {
 		return fmt.Errorf("%s unavailable: %w", []string{"Microphone", "WASAPI loopback"}[source], e)
 	}
-	t.devices = append(t.devices, dev)
+	t.devices[source] = dev
 	return nil
 }
 func start(ctx malgo.Context, dir string, opt settings) (*take, error) {
@@ -112,15 +127,22 @@ func start(ctx malgo.Context, dir string, opt settings) (*take, error) {
 			t.closeDevices()
 		}
 	}()
-	if opt.mode != system {
-		if e := t.open(ctx, 0, opt.mic); e != nil {
-			return nil, e
+	var problems error
+	for j, id := range [2]*malgo.DeviceID{opt.mic, opt.output} {
+		if !requested(opt.mode, j) {
+			continue
 		}
+		if e := t.open(ctx, j, id); e != nil {
+			problems = errors.Join(problems, e)
+			continue
+		}
+		t.active[j] = true
 	}
-	if opt.mode != microphone {
-		if e := t.open(ctx, 1, nil); e != nil {
-			return nil, e
-		}
+	if !t.active[0] && !t.active[1] {
+		return nil, problems
+	}
+	if problems != nil {
+		t.warning = problems.Error()
 	}
 	group, e := openGroup(dir, opt.format, opt.mode == both && opt.split, time.Now())
 	if e != nil {
@@ -139,30 +161,56 @@ func start(ctx malgo.Context, dir string, opt settings) (*take, error) {
 	ok = true
 	return t, nil
 }
+func requested(mode, j int) bool { return mode == both || mode == j+1 }
+
 func (t *take) closeDevices() {
-	for _, d := range t.devices {
-		d.Uninit()
+	for j, d := range t.devices {
+		if d != nil {
+			d.Uninit()
+			t.devices[j] = nil
+		}
 	}
-	t.devices = nil
 }
 func (t *take) resume() error {
 	t.epoch = time.Now()
-	for _, d := range t.devices {
-		if e := d.Start(); e != nil {
-			return e
+	t.segmentStarted = false
+	t.lastPacket = [2]time.Time{}
+	t.lastSignal = [2]time.Time{}
+	var err error
+	for j, d := range t.devices {
+		if d == nil {
+			continue
 		}
+		if e := d.Start(); e != nil {
+			err = errors.Join(err, fmt.Errorf("%s start: %w", sourceName[j], e))
+			d.Uninit()
+			t.devices[j] = nil
+			t.active[j] = false
+		}
+	}
+	if !t.active[0] && !t.active[1] {
+		return err
+	}
+	if err != nil {
+		t.warning = err.Error()
 	}
 	t.paused = false
 	return nil
 }
 func (t *take) live() bool {
-	for _, d := range t.devices {
-		if !d.IsStarted() {
-			return false
+	for j, d := range t.devices {
+		if d != nil && !d.IsStarted() {
+			t.warning = sourceName[j] + " disconnected"
+			d.Uninit()
+			t.devices[j] = nil
+			t.active[j] = false
 		}
 	}
-	return true
+	return t.active[0] || t.active[1]
 }
+
+var sourceName = [2]string{"MIC", "SYS"}
+
 func (t *take) position(at time.Time) int64 {
 	elapsed := at.Sub(t.epoch)
 	return int64(elapsed/time.Second)*rate + int64(elapsed%time.Second)*rate/int64(time.Second)
@@ -172,9 +220,12 @@ func (t *take) position(at time.Time) int64 {
 // a long WASAPI gap means silence, not a reason to stall microphone capture.
 func (t *take) enqueue(p packet) {
 	tr := &t.tracks[p.source]
+	t.lastPacket[p.source] = p.at
 	n := int64(len(p.data) / 8)
 	pos := max(int64(0), t.position(p.at)-n)
-	if tr.end != 0 && abs64(pos-tr.end) < rate/25 {
+	// An endpoint can deliver several adjacent packets in one callback burst.
+	// Never let a late packet overwrite earlier audio awaiting the mixer.
+	if tr.end != 0 && pos-tr.end < rate/25 {
 		pos = tr.end
 	}
 	pos = max(t.cursor, pos)
@@ -193,13 +244,6 @@ func (t *take) enqueue(p packet) {
 	}
 	tr.end = pos + n
 }
-func abs64(x int64) int64 {
-	if x < 0 {
-		return -x
-	}
-	return x
-}
-
 func (t *take) setVolume(j, percent int) {
 	t.target[j] = float64(percent) / 100
 	t.ramp[j] = rate / 200 // 5 ms to avoid clicks
@@ -271,6 +315,21 @@ func (t *take) render(n int) error {
 		}
 		pcm[0] = f.appendPCM(pcm[0], mix)
 	}
+	for j, level := range t.levels {
+		if level > 0 {
+			t.signal[j] = true
+			t.lastSignal[j] = t.lastPacket[j]
+		}
+	}
+	if !t.audible {
+		// Check the actual output after gain, downmix and bit-depth rounding.
+		for _, b := range pcm[0] {
+			if b != 0 {
+				t.audible = true
+				break
+			}
+		}
+	}
 	if max(t.peak[0], t.peak[1]) > 1 {
 		t.clipUntil = time.Now().Add(time.Second)
 	}
@@ -292,10 +351,22 @@ func (t *take) render(n int) error {
 func (t *take) drain(final bool) error {
 	t.peak = stereo{}
 	t.levels = [2]float64{}
-	end := t.position(time.Now())
 	for i := len(t.queue); i > 0; i-- {
-		t.enqueue(<-t.queue)
+		p := <-t.queue
+		if !t.segmentStarted {
+			// Don't manufacture a silent take when no endpoint delivered any PCM.
+			first := p.at.Add(-time.Duration(len(p.data)/8) * time.Second / rate)
+			if first.After(t.epoch) {
+				t.epoch = first
+			}
+			t.segmentStarted = true
+		}
+		t.enqueue(p)
 	}
+	if !t.segmentStarted {
+		return nil
+	}
+	end := t.position(time.Now())
 	if final {
 		for _, tr := range t.tracks {
 			end = max(end, tr.end)
@@ -319,9 +390,10 @@ func (t *take) pause() error {
 	if t.paused {
 		return t.resume()
 	}
+	var stopErr error
 	for _, d := range t.devices {
-		if e := d.Stop(); e != nil {
-			return e
+		if d != nil {
+			stopErr = errors.Join(stopErr, d.Stop())
 		}
 	}
 	t.paused = true
@@ -330,7 +402,7 @@ func (t *take) pause() error {
 	t.tracks = [2]track{}
 	t.peak = stereo{}
 	t.levels = [2]float64{}
-	return e
+	return errors.Join(stopErr, e)
 }
 func (t *take) save() error {
 	var err error
@@ -338,5 +410,40 @@ func (t *take) save() error {
 		err = t.pause()
 	}
 	t.closeDevices()
-	return errors.Join(err, t.finishFiles())
+	empty := t.rec.samples == 0 && len(t.rec.pending) == 0
+	finish := t.finishFiles()
+	if empty && err == nil && t.writeErr == nil {
+		return errors.New("No audio received · check device")
+	}
+	return errors.Join(err, finish)
+}
+func (t *take) problem(now time.Time) string {
+	if !t.active[0] && t.mode != system {
+		return "MIC unavailable · SYS only"
+	}
+	if !t.active[1] && t.mode != microphone {
+		return "SYS unavailable · MIC only"
+	}
+	if t.paused {
+		return ""
+	}
+	if now.Before(t.clipUntil) {
+		return "CLIP · Lower volume"
+	}
+	if (!t.active[0] || t.target[0] == 0) && (!t.active[1] || t.target[1] == 0) {
+		return "Mix muted · 0 resets volumes"
+	}
+	if now.Sub(t.epoch) < 2*time.Second {
+		return ""
+	}
+	if t.active[0] && now.Sub(t.lastSignal[0]) > 2*time.Second {
+		if t.active[1] && now.Sub(t.lastSignal[1]) > 2*time.Second {
+			return "No signal · check MIC and SYS devices"
+		}
+		return "MIC silent · check input or permissions"
+	}
+	if t.active[1] && now.Sub(t.lastSignal[1]) > 2*time.Second {
+		return "SYS quiet · check playback device"
+	}
+	return ""
 }

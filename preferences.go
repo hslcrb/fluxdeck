@@ -15,6 +15,7 @@ import (
 type preferences struct {
 	Folder     string `json:"folder"`
 	Microphone string `json:"microphone_id"`
+	Output     string `json:"output_id,omitempty"`
 	Mode       int    `json:"mode"`
 	Channels   int    `json:"channels"`
 	Depth      int    `json:"bits"`
@@ -25,7 +26,7 @@ type preferences struct {
 
 func (a *app) snapshot() preferences {
 	o := a.opt
-	return preferences{a.dir, a.preferred, o.mode, o.channels, o.depth, o.split, o.mix, o.solo}
+	return preferences{a.dir, a.preferred, a.preferredOutput, o.mode, o.channels, o.depth, o.split, o.mix, o.solo}
 }
 func (p preferences) valid() bool {
 	if !filepath.IsAbs(p.Folder) || p.Mode < 0 || p.Mode >= len(modes) || (p.Channels != 1 && p.Channels != 2) || (p.Depth != 16 && p.Depth != 24) {
@@ -58,6 +59,7 @@ func (a *app) load(path string) error {
 	}
 	a.dir = p.Folder
 	a.preferred = p.Microphone
+	a.preferredOutput = p.Output
 	a.opt = settings{format: format{p.Channels, p.Depth}, mode: p.Mode, split: p.Split, mix: p.Mix, solo: p.Solo}
 	return nil
 }
@@ -137,4 +139,21 @@ func (a *app) restoreMic(list []malgo.DeviceInfo) {
 		}
 	}
 	a.message = "Saved mic unavailable · Auto · F5 retry"
+}
+
+func (a *app) restoreOutput(list []malgo.DeviceInfo) {
+	a.outputs = list
+	a.output = 0
+	a.opt.output = nil
+	if a.preferredOutput == "" {
+		return
+	}
+	for i := range list {
+		if list[i].ID.String() == a.preferredOutput {
+			a.output = i + 1
+			a.opt.output = &list[i].ID
+			return
+		}
+	}
+	a.message = "Saved output offline · Auto · F5 retry"
 }

@@ -16,10 +16,14 @@ import (
 	"time"
 )
 
-const version = "0.5.0"
+const version = "0.5.1"
 
 type app struct {
 	preferred          string
+	preferredOutput    string
+	outputs            []malgo.DeviceInfo
+	output             int
+	report             string
 	editor             *folderEditor
 	pasting            bool
 	notice             string
@@ -46,11 +50,28 @@ func (a *app) stop(cause error) {
 		a.message = "Check file: " + err.Error()
 		if t.rec.samples == 0 {
 			a.last = ""
+			a.message = err.Error()
 		}
 	} else {
 		a.message = "Saved  /  " + a.last
 		if t.stems[0] != nil {
 			a.message = "Saved 3 FLAC · " + a.last
+		}
+		if !t.audible {
+			a.report = "Silent mix · check devices and volumes"
+			if t.signal[0] || t.signal[1] {
+				a.report = "Silent mix · 0 resets volumes"
+			}
+		} else if t.mode == both {
+			if !t.signal[0] {
+				a.report = "MIC silent · ↑↓ choose microphone"
+			}
+			if !t.signal[1] {
+				a.report = "SYS silent · ←→ choose playback device"
+			}
+		}
+		if t.warning != "" && t.audible {
+			a.report = t.warning
 		}
 	}
 }
@@ -90,6 +111,9 @@ func (a *app) draw(s tcell.Screen) {
 	var levels [2]float64
 	if t := a.current; t != nil {
 		status = "● REC"
+		if !t.segmentStarted {
+			status = "◌ WAIT"
+		}
 		c = red
 		if t.paused {
 			status = "Ⅱ PAUSED"
@@ -105,6 +129,10 @@ func (a *app) draw(s tcell.Screen) {
 		line(2, gray, "Resize to 46 x 19")
 		line(3, mint, modes[a.opt.mode])
 		line(4, red, a.message)
+		line(5, red, a.report)
+		if a.current != nil {
+			line(5, red, a.current.problem(time.Now()))
+		}
 		s.Show()
 		return
 	}
@@ -121,7 +149,16 @@ func (a *app) draw(s tcell.Screen) {
 		name = "Off"
 	}
 	line(3, white, "MIC  "+name)
-	line(4, gray, fmt.Sprintf("FLAC   48 kHz   %d bit   %s", a.opt.depth, []string{"", "Mono", "Stereo"}[a.opt.channels]))
+	output := "Auto · Windows default"
+	if a.output > 0 {
+		output = a.outputs[a.output-1].Name()
+	} else if a.preferredOutput != "" {
+		output = "Auto · saved output offline · F5 retry"
+	}
+	if a.opt.mode == microphone {
+		output = "Off"
+	}
+	line(4, white, "SYS  "+output)
 	for j, label := range []string{"MIC", "SYS"} {
 		level := levels[j]
 		bars := w - 32
@@ -145,15 +182,24 @@ func (a *app) draw(s tcell.Screen) {
 		}
 		line(6+j, col, fmt.Sprintf("%s %3d%% %s  ", label, a.opt.gains()[j], key)+strings.Repeat("━", fill)+strings.Repeat("·", bars-fill)+" "+reading)
 	}
+	detail := ""
 	if a.opt.mode == both {
-		text := "MIX only"
+		detail = " · MIX only"
 		if a.opt.split {
-			text = "MIX + MIC + SYS · raw even when muted"
+			detail = " · MIX + MIC + SYS"
 		}
-		line(5, mint, text)
 	}
-	if a.current != nil && time.Now().Before(a.current.clipUntil) {
-		line(8, red, "CLIP · Lower volume")
+	line(5, mint, fmt.Sprintf("FLAC 48k %dbit %s%s", a.opt.depth, []string{"", "Mono", "Stereo"}[a.opt.channels], detail))
+	warning := a.report
+	if t := a.current; t != nil {
+		warning = t.problem(time.Now())
+	} else if g := a.opt.gains(); (!requested(a.opt.mode, 0) || g[0] == 0) && (!requested(a.opt.mode, 1) || g[1] == 0) {
+		warning = "Mix muted · 0 resets volumes"
+	}
+	if warning == "" && a.opt.mode == both && a.opt.split && a.current == nil {
+		line(8, gray, "Raw files include muted inputs")
+	} else {
+		line(8, red, warning)
 	}
 	a.wave(s, base, w-4, 9, h-15)
 	line(h-6, gray, tailText(a.dir, w-4))
@@ -165,24 +211,46 @@ func (a *app) draw(s tcell.Screen) {
 	if a.notice != "" {
 		line(1, red, a.notice)
 	}
-	line(h-4, gray, "1/2 Mic −/+   3/4 System −/+   5% steps")
+	line(h-4, gray, "1/2 Mic −/+   3/4 Sys −/+   0 Reset gain")
 	line(h-3, white, "R Rec   Space Pause   S Save   Q Quit")
 	if a.current == nil {
-		line(h-2, gray, "M Source   ↑↓ Mic   B Bits   C Channels")
-		line(h-1, gray, "D Folder   F5 Refresh   T Mix / 3 files")
+		line(h-2, gray, "M Source   ↑↓ Mic   ←→ Sys   B Bits  C Ch")
+		line(h-1, gray, "D Folder  F5 Refresh  T Split  F9 Rec")
 	} else {
 		line(h-2, gray, filepath.Base(a.current.rec.f.Name()))
+		if a.current.stems[0] != nil {
+			line(h-1, gray, "RAW files include muted inputs · F10 Save")
+		} else {
+			line(h-1, gray, "F10 Save")
+		}
 	}
 	s.Show()
 }
 func (a *app) refresh(ctx malgo.Context) {
 	mics, err := ctx.Devices(malgo.Capture)
 	a.restoreMic(mics)
+	outputs, outErr := ctx.Devices(malgo.Playback)
+	a.restoreOutput(outputs)
+	if outErr != nil {
+		a.message = "Output list unavailable · F5 retry"
+	}
 	if err != nil {
 		a.message = "Mic list unavailable · F5 retry"
 	}
 }
 func (a *app) configure(ctx malgo.Context, k *tcell.EventKey) {
+	if k.Key() == tcell.KeyRune && k.Rune() == '0' {
+		defaults := defaultSettings()
+		defaults.mode = a.opt.mode
+		*a.opt.gains() = *defaults.gains()
+		if a.current != nil {
+			for j, v := range a.opt.gains() {
+				a.current.setVolume(j, v)
+			}
+		}
+		a.report = ""
+		return
+	}
 	if key := k.Rune(); key >= '1' && key <= '4' && k.Key() == tcell.KeyRune {
 		j := int(key-'1') / 2
 		if (j == 0 && a.opt.mode == system) || (j == 1 && a.opt.mode == microphone) {
@@ -206,6 +274,21 @@ func (a *app) configure(ctx malgo.Context, k *tcell.EventKey) {
 	case tcell.KeyF5:
 		a.refresh(ctx)
 		return
+	case tcell.KeyLeft, tcell.KeyRight:
+		step := 1
+		if k.Key() == tcell.KeyLeft {
+			step = -1
+		}
+		a.output = (a.output + len(a.outputs) + 1 + step) % (len(a.outputs) + 1)
+		a.opt.output = nil
+		a.preferredOutput = ""
+		if a.output > 0 {
+			a.opt.output = &a.outputs[a.output-1].ID
+			a.preferredOutput = a.opt.output.String()
+		}
+		if a.opt.mode == microphone {
+			a.opt.mode = both
+		}
 	case tcell.KeyUp, tcell.KeyDown:
 		step := 1
 		if k.Key() == tcell.KeyUp {
@@ -243,6 +326,7 @@ func (a *app) configure(ctx malgo.Context, k *tcell.EventKey) {
 		}
 	}
 	a.failed = false
+	a.report = ""
 	a.message = "R to start · " + modes[a.opt.mode]
 }
 func run() (result error) {
@@ -280,6 +364,10 @@ func run() (result error) {
 		}
 		a.dir = path
 	}
+	// WASAPI initializes COM on the calling thread. All device operations
+	// and the deferred context teardown must run on that same OS thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var backends []malgo.Backend
 	if runtime.GOOS == "windows" {
 		backends = []malgo.Backend{malgo.BackendWasapi, malgo.BackendDsound, malgo.BackendWinmm}
@@ -297,7 +385,12 @@ func run() (result error) {
 	if e = s.Init(); e != nil {
 		return e
 	}
-	defer s.Fini()
+	defer func() {
+		s.Fini()
+		if a.report != "" && a.last != "" {
+			fmt.Fprintln(os.Stderr, "Fluxdeck:", a.report, "·", a.last)
+		}
+	}()
 	s.EnablePaste()
 	a.refresh(ctx.Context)
 	if _, err := os.Stat(a.dir); err != nil {
@@ -356,6 +449,12 @@ func run() (result error) {
 				if a.pasting {
 					continue
 				}
+				switch k.Key() {
+				case tcell.KeyF9:
+					k = tcell.NewEventKey(tcell.KeyRune, 'r', 0)
+				case tcell.KeyF10:
+					k = tcell.NewEventKey(tcell.KeyRune, 's', 0)
+				}
 				a.configure(ctx.Context, k)
 				if k.Key() == tcell.KeyCtrlC || k.Key() == tcell.KeyEscape {
 					exit = true
@@ -364,11 +463,14 @@ func run() (result error) {
 				case "r":
 					if a.current == nil {
 						a.history = nil
+						a.report = ""
 						a.message = ""
 						a.current, e = start(ctx.Context, a.dir, a.opt)
 						a.failed = e != nil
 						if e != nil {
 							a.message = e.Error()
+						} else if a.current.warning != "" {
+							a.message = a.current.warning
 						}
 					}
 				case " ":
@@ -404,6 +506,7 @@ func run() (result error) {
 			if a.failed {
 				return errors.New(a.message)
 			}
+
 			return nil
 		}
 	}
